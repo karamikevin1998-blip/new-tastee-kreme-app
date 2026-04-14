@@ -9,22 +9,32 @@ const fs = require('fs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json({ limit: '25mb' }));
-app.use(express.static('public'));
-app.use('/uploads', express.static('uploads'));
+// ─── Data directory (persists on Railway via Volume) ──────────────────────────
+// On Railway: set DATA_DIR=/app/data in environment variables
+// Locally: saves to ./data in the project folder
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const DB_PATH = path.join(DATA_DIR, 'tastee_kreme.db');
 
-['uploads', 'database'].forEach(dir => {
+// Ensure directories exist
+[DATA_DIR, UPLOADS_DIR].forEach(dir => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
+app.use(express.json({ limit: '25mb' }));
+app.use(express.static('public'));
+app.use('/uploads', express.static(UPLOADS_DIR));
+
+// ─── Load zones ───────────────────────────────────────────────────────────────
 let ROUTES = [];
 try {
-  ROUTES = JSON.parse(fs.readFileSync('routes.json', 'utf8'));
+  ROUTES = JSON.parse(fs.readFileSync(path.join(__dirname, 'routes.json'), 'utf8'));
 } catch {
   ROUTES = ['Zone 1','Zone 2','Zone 3','Zone 4','Zone 5','Zone 6','Zone 7','Zone 8','Zone 9'];
 }
 
-const db = new Database('database/tastee_kreme.db');
+// ─── Database setup ───────────────────────────────────────────────────────────
+const db = new Database(DB_PATH);
 db.exec(`
   CREATE TABLE IF NOT EXISTS submissions (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,6 +53,10 @@ db.exec(`
   );
 `);
 
+console.log(`📁 Data directory: ${DATA_DIR}`);
+console.log(`🗄️  Database: ${DB_PATH}`);
+
+// ─── Anthropic client ──────────────────────────────────────────────────────────
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 async function analyzeFreezerImage(imageBase64, mimeType = 'image/jpeg') {
@@ -86,7 +100,7 @@ Respond with ONLY a valid JSON object — no extra text, no markdown:
   }
 }
 
-// Turbify / Yahoo Business Mail
+// ─── Email transporter (Turbify / Yahoo Business Mail) ────────────────────────
 function createTransporter() {
   return nodemailer.createTransport({
     host: 'smtp.mail.yahoo.com',
@@ -99,8 +113,10 @@ function createTransporter() {
   });
 }
 
+// ─── API: Get zones ───────────────────────────────────────────────────────────
 app.get('/api/routes', (req, res) => res.json(ROUTES));
 
+// ─── API: Submit freezer check ────────────────────────────────────────────────
 app.post('/api/submit', async (req, res) => {
   try {
     const { route_name, store_identifier, store_type, rep_name, image_data, image_type } = req.body;
@@ -111,13 +127,15 @@ app.post('/api/submit', async (req, res) => {
     const dateStr = now.toISOString().split('T')[0];
     const timestamp = Date.now();
     const ext = (image_type || '').includes('png') ? 'png' : 'jpg';
-    const dateDir = path.join('uploads', dateStr);
+
+    // Save to persistent volume folder
+    const dateDir = path.join(UPLOADS_DIR, dateStr);
     if (!fs.existsSync(dateDir)) fs.mkdirSync(dateDir, { recursive: true });
 
     const safeStore = (store_identifier || '').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 30);
     const filename = `${dateStr}/${timestamp}_${safeStore}.${ext}`;
     const base64Data = image_data.replace(/^data:image\/[a-z+]+;base64,/, '');
-    fs.writeFileSync(path.join('uploads', filename), Buffer.from(base64Data, 'base64'));
+    fs.writeFileSync(path.join(UPLOADS_DIR, filename), Buffer.from(base64Data, 'base64'));
 
     const analysis = await analyzeFreezerImage(base64Data, image_type || 'image/jpeg');
 
@@ -141,6 +159,7 @@ app.post('/api/submit', async (req, res) => {
   }
 });
 
+// ─── API: Get submissions ─────────────────────────────────────────────────────
 app.get('/api/submissions', (req, res) => {
   const date = req.query.date || new Date().toISOString().split('T')[0];
   const route = req.query.route || null;
@@ -151,6 +170,7 @@ app.get('/api/submissions', (req, res) => {
   res.json(db.prepare(query).all(...params));
 });
 
+// ─── API: Stats ───────────────────────────────────────────────────────────────
 app.get('/api/stats', (req, res) => {
   const date = req.query.date || new Date().toISOString().split('T')[0];
   const stats = db.prepare(`
@@ -165,6 +185,7 @@ app.get('/api/stats', (req, res) => {
   res.json({ date, stats, byRoute });
 });
 
+// ─── API: Send daily report email ─────────────────────────────────────────────
 app.post('/api/send-report', async (req, res) => {
   try {
     if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)
